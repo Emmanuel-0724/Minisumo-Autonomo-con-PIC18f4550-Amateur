@@ -3,6 +3,21 @@
  * Author: Luis Angel Millan Vasquez
  *
  * Created on 25 de noviembre de 2026, 10:53 PM
+ *
+ * Driver del sensor reflectivo QRD1114 para PIC18F4550 (detecciï¿½n de borde
+ * de dohyo/pista con histï¿½resis, calibraciï¿½n y persistencia en EEPROM).
+ *
+ * Ejemplo de uso:
+ *     QRD_Init();
+ *     if (QRD_LoadCalibration() != QRD_OK) {      // Sin datos vï¿½lidos:
+ *         QRD_CalibrateFloorAll();                //  1) sensores sobre el piso
+ *         QRD_CalibrateEdgeAll();                 //  2) sensores sobre el borde
+ *         QRD_SaveCalibration();                  //  3) guarda en EEPROM
+ *     }
+ *     while (1) {
+ *         uint8_t mask = QRD_GetEdgeMask();       // QRD_EDGE_LEFT/RIGHT_MASK
+ *         ...
+ *     }
  */
 
 
@@ -14,9 +29,45 @@
 #define _XTAL_FREQ (QRD_FOSC_MHZ * 1000000UL)
 #endif
 
-/* Tamaño del bloque guardado en EEPROM:
+/* Umbrales PROVISIONALES (antes de calibrar). Se pueden redefinir desde el
+ * header o desde las opciones del compilador. Asumen ADC de 10 bits. */
+#ifndef QRD_PROV_TH_LOW
+#define QRD_PROV_TH_LOW   300U
+#endif
+#ifndef QRD_PROV_TH_HIGH
+#define QRD_PROV_TH_HIGH  600U
+#endif
+
+/* Mï¿½ximo de iteraciones esperando el fin de una conversiï¿½n ADC. Evita que
+ * el programa se cuelgue si el ADC no responde (mal configurado o sin reloj). */
+#ifndef QRD_ADC_TIMEOUT
+#define QRD_ADC_TIMEOUT   2000U
+#endif
+
+/* 1 = QRD_IsEdge() devuelve false mientras el sensor no estï¿½ calibrado (mï¿½s
+ * seguro). 0 = usa los umbrales provisionales (comportamiento original). */
+#ifndef QRD_REQUIRE_CALIBRATION
+#define QRD_REQUIRE_CALIBRATION  0
+#endif
+
+/* Tamaï¿½o del bloque guardado en EEPROM:
  * [magic] + (floor_lo, floor_hi, edge_lo, edge_hi) por sensor + [checksum] */
 #define EE_SIZE   (2U + (4U * (uint8_t)QRD_NUM_SENSORS))
+
+/* Valida el ï¿½ndice de sensor recibido por las funciones pï¿½blicas. */
+#define SENSOR_VALID(s)   ((s) < QRD_NUM_SENSORS)
+
+/* ------------------------------------------------------------------------ */
+/* Comprobaciones en tiempo de compilaciï¿½n (falla con "tamaï¿½o de arreglo    */
+/* negativo" si no se cumplen).                                             */
+/* ------------------------------------------------------------------------ */
+/* El bloque de calibraciï¿½n debe caber en los 256 bytes de EEPROM del PIC18F4550. */
+typedef char qrd_assert_ee_range[(((unsigned)QRD_EEPROM_ADDR + EE_SIZE) <= 256U) ? 1 : -1];
+/* getChannel() y ledWrite() solo contemplan 2 sensores (izquierdo/derecho). */
+typedef char qrd_assert_two_sensors[(QRD_NUM_SENSORS == 2) ? 1 : -1];
+/* Con QRD_HYST_DIV < 2 la histï¿½resis supera la mitad del contraste y los
+ * umbrales (mid -/+ hyst) se salen del rango entre piso y borde. */
+typedef char qrd_assert_hyst_div[(QRD_HYST_DIV >= 2) ? 1 : -1];
 
 /* ======================================================================== */
 /*                         VARIABLES PRIVADAS (static)                      */
@@ -28,12 +79,12 @@ static uint16_t g_floor[QRD_NUM_SENSORS];           /* Reflectancia del piso  */
 static uint16_t g_edge[QRD_NUM_SENSORS];            /* Reflectancia del borde */
 static bool     g_hasFloor[QRD_NUM_SENSORS];        /* Piso ya calibrado      */
 static bool     g_hasEdge[QRD_NUM_SENSORS];         /* Borde ya calibrado     */
-static bool     g_calibrated[QRD_NUM_SENSORS];      /* Umbrales válidos       */
+static bool     g_calibrated[QRD_NUM_SENSORS];      /* Umbrales vï¿½lidos       */
 
 static uint16_t g_thLow[QRD_NUM_SENSORS];           /* Umbral inferior        */
 static uint16_t g_thHigh[QRD_NUM_SENSORS];          /* Umbral superior        */
-static bool     g_edgeHigher[QRD_NUM_SENSORS];      /* Borde refleja más      */
-static bool     g_edgeActive[QRD_NUM_SENSORS];      /* Estado con histéresis  */
+static bool     g_edgeHigher[QRD_NUM_SENSORS];      /* Borde refleja mï¿½s      */
+static bool     g_edgeActive[QRD_NUM_SENSORS];      /* Estado con histï¿½resis  */
 
 /* ======================================================================== */
 /*                         FUNCIONES PRIVADAS (static)                      */
@@ -66,40 +117,66 @@ static void ledWrite(qrd_sensor_t sensor, uint8_t level)
 }
 
 /**
- * @brief Realiza UNA conversión ADC en el canal indicado (0 a 1023).
- * @details ADCON0: CHS<3:0> en bits 5:2, GO/DONE en bit 1, ADON en bit 0.
- *          La adquisición automática (ACQT) se encarga de cargar el capacitor
- *          de muestreo antes de convertir.
+ * @brief Espera a que el LED IR / fototransistor se estabilicen tras un
+ *        cambio de estado del LED. No hace nada si el LED no se controla.
  */
-static uint16_t adcReadChannel(uint8_t channel)
+static void ledSettle(void)
+{
+#if QRD_USE_LED_PIN
+    __delay_us(QRD_LED_SETTLE_US);
+#endif
+}
+
+/**
+ * @brief Selecciona el canal ADC y espera a que el multiplexor se estabilice.
+ * @details ADCON0: CHS<3:0> en bits 5:2, GO/DONE en bit 1, ADON en bit 0.
+ */
+static void adcSelect(uint8_t channel)
 {
     ADCON0 = (uint8_t)((uint8_t)(channel << 2) | 0x01U);    /* Canal + ADON */
     __delay_us(QRD_ADC_SETTLE_US);                          /* Estabiliza el mux */
+}
 
-    ADCON0bits.GO_nDONE = 1;                                /* Inicia conversión */
-    while (ADCON0bits.GO_nDONE) {
-        /* Espera a que termine (aprox. 12 Tad) */
+/**
+ * @brief Realiza UNA conversiï¿½n ADC en el canal ya seleccionado (0 a 1023).
+ * @details La adquisiciï¿½n automï¿½tica (ACQT) se encarga de cargar el capacitor
+ *          de muestreo antes de convertir. Si la conversiï¿½n no termina dentro
+ *          de QRD_ADC_TIMEOUT iteraciones se aborta y se devuelve el ï¿½ltimo
+ *          resultado disponible.
+ */
+static uint16_t adcConvert(void)
+{
+    uint16_t guard = QRD_ADC_TIMEOUT;
+
+    ADCON0bits.GO_nDONE = 1;                                /* Inicia conversiï¿½n */
+    while (ADCON0bits.GO_nDONE) {                           /* Aprox. 12 Tad */
+        if (--guard == 0U) {
+            ADCON0bits.GO_nDONE = 0;                        /* Aborta */
+            break;
+        }
     }
     return (uint16_t)(((uint16_t)ADRESH << 8) | ADRESL);    /* Resultado justificado a la derecha */
 }
 
 /**
  * @brief Promedia 'g_samples' conversiones del sensor (lectura cruda).
+ * @details El canal se selecciona una sola vez (no por muestra), lo que
+ *          acelera cada lectura. Redondea al entero mï¿½s cercano.
  */
 static uint16_t adcAverage(qrd_sensor_t sensor)
 {
     uint32_t sum = 0;
     uint8_t  i;
-    uint8_t  ch = getChannel(sensor);
 
+    adcSelect(getChannel(sensor));
     for (i = 0; i < g_samples; i++) {
-        sum += adcReadChannel(ch);
+        sum += adcConvert();
     }
-    return (uint16_t)(sum / g_samples);
+    return (uint16_t)((sum + (uint32_t)(g_samples >> 1)) / g_samples);
 }
 
 /**
- * @brief Convierte lectura cruda a reflectancia (mayor = más reflexión).
+ * @brief Convierte lectura cruda a reflectancia (mayor = mï¿½s reflexiï¿½n).
  */
 static uint16_t rawToReflectance(uint16_t raw)
 {
@@ -121,7 +198,7 @@ static uint16_t calMeasure(qrd_sensor_t sensor)
     for (i = 0; i < QRD_CAL_SAMPLES; i++) {
         sum += QRD_ReadReflectance(sensor);
     }
-    return (uint16_t)(sum / QRD_CAL_SAMPLES);
+    return (uint16_t)((sum + (uint32_t)(QRD_CAL_SAMPLES / 2U)) / QRD_CAL_SAMPLES);
 }
 
 /**
@@ -130,8 +207,8 @@ static uint16_t calMeasure(qrd_sensor_t sensor)
  *          mid  = (piso + borde) / 2
  *          hyst = contraste / QRD_HYST_DIV
  *          low  = mid - hyst ; high = mid + hyst
- *          La dirección (borde más reflectivo o menos) se deduce comparando
- *          ambas calibraciones, así funciona con cualquier combinación de
+ *          La direcciï¿½n (borde mï¿½s reflectivo o menos) se deduce comparando
+ *          ambas calibraciones, asï¿½ funciona con cualquier combinaciï¿½n de
  *          colores.
  */
 static qrd_status_t updateThresholds(qrd_sensor_t sensor)
@@ -151,7 +228,7 @@ static qrd_status_t updateThresholds(qrd_sensor_t sensor)
     contrast = higher ? (uint16_t)(ed - fl) : (uint16_t)(fl - ed);
 
     if (contrast < QRD_MIN_CONTRAST) {
-        g_calibrated[sensor] = false;       /* Señal insuficiente a esta altura */
+        g_calibrated[sensor] = false;       /* Seï¿½al insuficiente a esta altura */
         return QRD_CAL_LOW_CONTRAST;
     }
 
@@ -167,13 +244,57 @@ static qrd_status_t updateThresholds(qrd_sensor_t sensor)
 }
 
 /**
+ * @brief Mide y guarda la reflectancia de una superficie (piso o borde).
+ * @param isEdge false = piso, true = borde.
+ */
+static qrd_status_t calibrateSurface(qrd_sensor_t sensor, bool isEdge)
+{
+    uint16_t value;
+
+    if (!SENSOR_VALID(sensor)) {
+        return QRD_BAD_PARAM;
+    }
+
+    value = calMeasure(sensor);
+    if (isEdge) {
+        g_edge[sensor]    = value;
+        g_hasEdge[sensor] = true;
+    } else {
+        g_floor[sensor]    = value;
+        g_hasFloor[sensor] = true;
+    }
+    return updateThresholds(sensor);
+}
+
+/**
+ * @brief Calibra una superficie en TODOS los sensores y devuelve el peor estado.
+ * @details Prioridad: QRD_CAL_LOW_CONTRAST > QRD_CAL_PENDING > QRD_OK.
+ */
+static qrd_status_t calibrateAll(bool isEdge)
+{
+    qrd_status_t worst = QRD_OK;
+    qrd_status_t st;
+    uint8_t i;
+
+    for (i = 0; i < (uint8_t)QRD_NUM_SENSORS; i++) {
+        st = calibrateSurface((qrd_sensor_t)i, isEdge);
+        if (st == QRD_CAL_LOW_CONTRAST) {
+            worst = st;                         /* El error de contraste tiene prioridad */
+        } else if ((st == QRD_CAL_PENDING) && (worst == QRD_OK)) {
+            worst = st;
+        }
+    }
+    return worst;
+}
+
+/**
  * @brief Lee un byte de la EEPROM de datos del PIC18F4550.
  */
 static uint8_t eepromReadByte(uint8_t addr)
 {
     EEADR = addr;
     EECON1bits.EEPGD = 0;       /* Accede a EEPROM de datos (no a flash) */
-    EECON1bits.CFGS  = 0;       /* No a registros de configuración       */
+    EECON1bits.CFGS  = 0;       /* No a registros de configuraciï¿½n       */
     EECON1bits.RD    = 1;       /* Inicia la lectura                     */
     return EEDATA;
 }
@@ -186,6 +307,10 @@ static uint8_t eepromReadByte(uint8_t addr)
 static void eepromWriteByte(uint8_t addr, uint8_t data)
 {
     uint8_t gie;
+
+    while (EECON1bits.WR) {
+        /* Espera a que termine cualquier escritura previa en curso */
+    }
 
     if (eepromReadByte(addr) == data) {
         return;                 /* Evita desgaste innecesario de la EEPROM */
@@ -211,8 +336,22 @@ static void eepromWriteByte(uint8_t addr, uint8_t data)
     EECON1bits.WREN = 0;        /* Protege contra escrituras accidentales */
 }
 
+/**
+ * @brief Suma (mï¿½dulo 256) de 'len' bytes. Sirve para generar y validar el checksum.
+ */
+static uint8_t eeSum(const uint8_t *buf, uint8_t len)
+{
+    uint8_t sum = 0;
+    uint8_t i;
+
+    for (i = 0; i < len; i++) {
+        sum = (uint8_t)(sum + buf[i]);
+    }
+    return sum;
+}
+
 /* ======================================================================== */
-/*                              INICIALIZACIÓN                              */
+/*                              INICIALIZACIï¿½N                              */
 /* ======================================================================== */
 
 void QRD_Init(void)
@@ -226,11 +365,13 @@ void QRD_Init(void)
     QRD_S1_TRIS = 1;
 
 #if QRD_USE_LED_PIN
-    QRD_S0_LED_TRIS = 0;  QRD_S0_LED_LAT = 0;   /* LEDs IR como salidas, apagados */
-    QRD_S1_LED_TRIS = 0;  QRD_S1_LED_LAT = 0;
+    /* Primero el nivel (LAT) y despuï¿½s la direcciï¿½n (TRIS), para que el LED
+     * IR no se encienda un instante al configurarse como salida. */
+    QRD_S0_LED_LAT = 0;  QRD_S0_LED_TRIS = 0;   /* LEDs IR como salidas, apagados */
+    QRD_S1_LED_LAT = 0;  QRD_S1_LED_TRIS = 0;
 #endif
 
-    /* ADC: AN0 y AN1 analógicos, referencias VDD/VSS (VCFG = 00) */
+    /* ADC: AN0 y AN1 analï¿½gicos, referencias VDD/VSS (VCFG = 00) */
     ADCON1 = (uint8_t)(QRD_ADCON1_PCFG & 0x0FU);
 
     /* ADCON2: bit7 ADFM = 1 (justificado a la derecha), ACQT<5:3>, ADCS<2:0> */
@@ -240,7 +381,7 @@ void QRD_Init(void)
 
     ADCON0 = 0x01U;                             /* ADC encendido, canal 0 */
 
-    /* Estado inicial y umbrales PROVISIONALES (borde blanco = más reflexión) */
+    /* Estado inicial y umbrales PROVISIONALES (borde blanco = mï¿½s reflexiï¿½n) */
     g_samples = QRD_DEFAULT_SAMPLES;
     for (i = 0; i < (uint8_t)QRD_NUM_SENSORS; i++) {
         g_floor[i]      = 0;
@@ -248,8 +389,8 @@ void QRD_Init(void)
         g_hasFloor[i]   = false;
         g_hasEdge[i]    = false;
         g_calibrated[i] = false;
-        g_thLow[i]      = 300;
-        g_thHigh[i]     = 600;
+        g_thLow[i]      = QRD_PROV_TH_LOW;
+        g_thHigh[i]     = QRD_PROV_TH_HIGH;
         g_edgeHigher[i] = true;
         g_edgeActive[i] = false;
     }
@@ -274,18 +415,14 @@ uint16_t QRD_ReadRaw(qrd_sensor_t sensor)
 {
     uint16_t raw;
 
-    if (sensor >= QRD_NUM_SENSORS) {
+    if (!SENSOR_VALID(sensor)) {
         return 0;
     }
 
     ledWrite(sensor, 1);
-#if QRD_USE_LED_PIN
-    __delay_us(QRD_LED_SETTLE_US);
-#endif
+    ledSettle();
     raw = adcAverage(sensor);
-#if QRD_USE_LED_PIN
     ledWrite(sensor, 0);                        /* Apaga el LED para ahorrar corriente */
-#endif
     return raw;
 }
 
@@ -296,23 +433,23 @@ uint16_t QRD_ReadReflectance(qrd_sensor_t sensor)
     uint16_t active;
 #endif
 
-    if (sensor >= QRD_NUM_SENSORS) {
+    if (!SENSOR_VALID(sensor)) {
         return 0;
     }
 
 #if QRD_USE_LED_PIN
     /* 1) Lectura con LED APAGADO: solo luz ambiente */
     ledWrite(sensor, 0);
-    __delay_us(QRD_LED_SETTLE_US);
+    ledSettle();
     ambient = rawToReflectance(adcAverage(sensor));
 
     /* 2) Lectura con LED ENCENDIDO: ambiente + luz reflejada */
     ledWrite(sensor, 1);
-    __delay_us(QRD_LED_SETTLE_US);
+    ledSettle();
     active = rawToReflectance(adcAverage(sensor));
     ledWrite(sensor, 0);
 
-    /* 3) La diferencia es solo la reflexión del LED (nunca negativa) */
+    /* 3) La diferencia es solo la reflexiï¿½n del LED (nunca negativa) */
     return (active > ambient) ? (uint16_t)(active - ambient) : 0U;
 #else
     return rawToReflectance(adcAverage(sensor));
@@ -320,67 +457,33 @@ uint16_t QRD_ReadReflectance(qrd_sensor_t sensor)
 }
 
 /* ======================================================================== */
-/*                              CALIBRACIÓN                                 */
+/*                              CALIBRACIï¿½N                                 */
 /* ======================================================================== */
 
 qrd_status_t QRD_CalibrateFloor(qrd_sensor_t sensor)
 {
-    if (sensor >= QRD_NUM_SENSORS) {
-        return QRD_BAD_PARAM;
-    }
-    g_floor[sensor]    = calMeasure(sensor);
-    g_hasFloor[sensor] = true;
-    return updateThresholds(sensor);
+    return calibrateSurface(sensor, false);
 }
 
 qrd_status_t QRD_CalibrateEdge(qrd_sensor_t sensor)
 {
-    if (sensor >= QRD_NUM_SENSORS) {
-        return QRD_BAD_PARAM;
-    }
-    g_edge[sensor]    = calMeasure(sensor);
-    g_hasEdge[sensor] = true;
-    return updateThresholds(sensor);
+    return calibrateSurface(sensor, true);
 }
 
 qrd_status_t QRD_CalibrateFloorAll(void)
 {
-    qrd_status_t worst = QRD_OK;
-    qrd_status_t st;
-    uint8_t i;
-
-    for (i = 0; i < (uint8_t)QRD_NUM_SENSORS; i++) {
-        st = QRD_CalibrateFloor((qrd_sensor_t)i);
-        if (st == QRD_CAL_LOW_CONTRAST) {
-            worst = st;                         /* El error de contraste tiene prioridad */
-        } else if ((st == QRD_CAL_PENDING) && (worst == QRD_OK)) {
-            worst = st;
-        }
-    }
-    return worst;
+    return calibrateAll(false);
 }
 
 qrd_status_t QRD_CalibrateEdgeAll(void)
 {
-    qrd_status_t worst = QRD_OK;
-    qrd_status_t st;
-    uint8_t i;
-
-    for (i = 0; i < (uint8_t)QRD_NUM_SENSORS; i++) {
-        st = QRD_CalibrateEdge((qrd_sensor_t)i);
-        if (st == QRD_CAL_LOW_CONTRAST) {
-            worst = st;
-        } else if ((st == QRD_CAL_PENDING) && (worst == QRD_OK)) {
-            worst = st;
-        }
-    }
-    return worst;
+    return calibrateAll(true);
 }
 
 qrd_status_t QRD_SetThresholds(qrd_sensor_t sensor, uint16_t low, uint16_t high,
                                bool edgeIsHigher)
 {
-    if ((sensor >= QRD_NUM_SENSORS) || (low >= high) || (high > QRD_ADC_MAX)) {
+    if (!SENSOR_VALID(sensor) || (low >= high) || (high > QRD_ADC_MAX)) {
         return QRD_BAD_PARAM;
     }
     g_thLow[sensor]      = low;
@@ -393,7 +496,7 @@ qrd_status_t QRD_SetThresholds(qrd_sensor_t sensor, uint16_t low, uint16_t high,
 
 qrd_status_t QRD_GetThresholds(qrd_sensor_t sensor, uint16_t *low, uint16_t *high)
 {
-    if ((sensor >= QRD_NUM_SENSORS) || (low == NULL) || (high == NULL)) {
+    if (!SENSOR_VALID(sensor) || (low == NULL) || (high == NULL)) {
         return QRD_BAD_PARAM;
     }
     *low  = g_thLow[sensor];
@@ -404,7 +507,7 @@ qrd_status_t QRD_GetThresholds(qrd_sensor_t sensor, uint16_t *low, uint16_t *hig
 qrd_status_t QRD_GetCalibration(qrd_sensor_t sensor, uint16_t *floorValue,
                                 uint16_t *edgeValue)
 {
-    if ((sensor >= QRD_NUM_SENSORS) || (floorValue == NULL) || (edgeValue == NULL)) {
+    if (!SENSOR_VALID(sensor) || (floorValue == NULL) || (edgeValue == NULL)) {
         return QRD_BAD_PARAM;
     }
     if (!(g_hasFloor[sensor] && g_hasEdge[sensor])) {
@@ -417,35 +520,44 @@ qrd_status_t QRD_GetCalibration(qrd_sensor_t sensor, uint16_t *floorValue,
 
 bool QRD_IsCalibrated(qrd_sensor_t sensor)
 {
-    if (sensor >= QRD_NUM_SENSORS) {
+    if (!SENSOR_VALID(sensor)) {
         return false;
     }
     return g_calibrated[sensor];
 }
 
 /* ======================================================================== */
-/*                          DETECCIÓN DE BORDE                              */
+/*                          DETECCIï¿½N DE BORDE                              */
 /* ======================================================================== */
 
+/* Nota: con QRD_REQUIRE_CALIBRATION = 0 (por defecto), un sensor sin calibrar
+ * usa los umbrales provisionales de QRD_Init(); conviene comprobar
+ * QRD_IsCalibrated(). Con 1, devuelve false hasta que estï¿½ calibrado. */
 bool QRD_IsEdge(qrd_sensor_t sensor)
 {
     uint16_t r;
 
-    if (sensor >= QRD_NUM_SENSORS) {
+    if (!SENSOR_VALID(sensor)) {
         return false;
     }
+
+#if QRD_REQUIRE_CALIBRATION
+    if (!g_calibrated[sensor]) {
+        return false;
+    }
+#endif
 
     r = QRD_ReadReflectance(sensor);
 
     if (g_edgeHigher[sensor]) {
-        /* Borde = MÁS reflexión (línea blanca sobre dohyo negro) */
+        /* Borde = Mï¿½S reflexiï¿½n (lï¿½nea blanca sobre dohyo negro) */
         if (!g_edgeActive[sensor]) {
             if (r >= g_thHigh[sensor]) { g_edgeActive[sensor] = true; }     /* Entra al borde */
         } else {
             if (r <= g_thLow[sensor])  { g_edgeActive[sensor] = false; }    /* Sale del borde */
         }
     } else {
-        /* Borde = MENOS reflexión (caso inverso) */
+        /* Borde = MENOS reflexiï¿½n (caso inverso) */
         if (!g_edgeActive[sensor]) {
             if (r <= g_thLow[sensor])  { g_edgeActive[sensor] = true; }
         } else {
@@ -473,14 +585,15 @@ bool QRD_AnyEdge(void)
 /*                           EEPROM (PERSISTENCIA)                          */
 /* ======================================================================== */
 
+/* Solo se guardan piso y borde; los umbrales se recalculan al cargar.
+ * Los umbrales fijados con QRD_SetThresholds() NO se persisten. */
 qrd_status_t QRD_SaveCalibration(void)
 {
     uint8_t buf[EE_SIZE];
-    uint8_t sum;
     uint8_t i;
     uint8_t k = 0;
 
-    /* Solo se guarda si ambos sensores tienen piso, borde y umbrales válidos */
+    /* Solo se guarda si ambos sensores tienen piso, borde y umbrales vï¿½lidos */
     for (i = 0; i < (uint8_t)QRD_NUM_SENSORS; i++) {
         if (!(g_hasFloor[i] && g_hasEdge[i] && g_calibrated[i])) {
             return QRD_CAL_PENDING;
@@ -496,12 +609,8 @@ qrd_status_t QRD_SaveCalibration(void)
         buf[k++] = (uint8_t)(g_edge[i] >> 8);
     }
 
-    /* Checksum: la suma de TODOS los bytes (incluido él) debe dar 0 */
-    sum = 0;
-    for (i = 0; i < (uint8_t)(EE_SIZE - 1U); i++) {
-        sum = (uint8_t)(sum + buf[i]);
-    }
-    buf[EE_SIZE - 1U] = (uint8_t)(0U - sum);
+    /* Checksum: la suma de TODOS los bytes (incluido ï¿½l) debe dar 0 */
+    buf[EE_SIZE - 1U] = (uint8_t)(0U - eeSum(buf, (uint8_t)(EE_SIZE - 1U)));
 
     for (i = 0; i < (uint8_t)EE_SIZE; i++) {
         eepromWriteByte((uint8_t)(QRD_EEPROM_ADDR + i), buf[i]);
@@ -512,7 +621,6 @@ qrd_status_t QRD_SaveCalibration(void)
 qrd_status_t QRD_LoadCalibration(void)
 {
     uint8_t buf[EE_SIZE];
-    uint8_t sum = 0;
     uint8_t i;
     uint8_t k;
     qrd_status_t st;
@@ -520,11 +628,10 @@ qrd_status_t QRD_LoadCalibration(void)
 
     for (i = 0; i < (uint8_t)EE_SIZE; i++) {
         buf[i] = eepromReadByte((uint8_t)(QRD_EEPROM_ADDR + i));
-        sum = (uint8_t)(sum + buf[i]);
     }
 
     /* Valida la marca y el checksum (la suma total debe ser 0) */
-    if ((buf[0] != QRD_EEPROM_MAGIC) || (sum != 0U)) {
+    if ((buf[0] != QRD_EEPROM_MAGIC) || (eeSum(buf, (uint8_t)EE_SIZE) != 0U)) {
         return QRD_NO_SAVED_DATA;
     }
 
